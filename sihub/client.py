@@ -1,19 +1,20 @@
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import httpx
+from . import __version__
 from .config import get_config, get_token
 
 
 class APIClient:
     def __init__(self, base_url: Optional[str] = None):
         cfg = get_config()
-        self.base_url = (base_url or cfg.get("api_url") or "http://localhost:8000/api/v1").rstrip("/")
+        self.base_url = (base_url or cfg.get("api_url") or "https://api.aistorehub.in/api/v1").rstrip("/")
         self.token = get_token()
 
     def _headers(self) -> Dict[str, str]:
         headers = {
             "Accept": "application/json",
-            "User-Agent": "aistorehub-cli/0.1.4",
+            "User-Agent": f"aistorehub-cli/{__version__}",
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"

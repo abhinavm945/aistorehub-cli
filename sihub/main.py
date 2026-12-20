@@ -21,8 +21,10 @@ from .mcp import inject_mcp_config, list_mcp_servers, remove_mcp_config, lint_mc
 from .packager import inspect_directory, create_bundle_zip
 
 
+from . import __version__
+
 @click.group()
-@click.version_option("0.1.16", prog_name="aistorehub")
+@click.version_option(__version__, prog_name="aistorehub")
 @click.option("--no-telemetry", is_flag=True, default=False, help="Disable anonymous usage telemetry for this command invocation")
 def cli(no_telemetry: bool = False):
     """
@@ -440,15 +442,24 @@ def mcp(
     click.secho(f"Safety Notice: Auto-configuring MCP server '{system_slug}' for your local AI client.", fg="cyan")
     click.echo("Local configuration files will be safely updated (with timestamped *.bak backups created).")
 
+    import platform as _plat
+    os_name = _plat.system().lower() or "unknown"
     results = inject_mcp_config(system_slug, server_config, target_client=target_client)
+    sys_id = sys_data.get("id") if "sys_data" in locals() and sys_data else None
     if not results:
         click.secho("No supported AI clients detected on your machine.", fg="yellow")
+        if sys_id:
+            api.log_event("install_failed", system_id=sys_id, entity_type=f"{target_client or 'auto'}:{os_name}")
         return
 
     click.echo("")
-    any_success = any(ok for _, _, ok in results)
-    if any_success and "sys_data" in locals() and sys_data and sys_data.get("id"):
-        api.log_event("mcp_configured", system_id=sys_data["id"])
+    if sys_id:
+        for c_name, _, ok in results:
+            api.log_event(
+                "install_success" if ok else "install_failed",
+                system_id=sys_id,
+                entity_type=f"{c_name}:{os_name}",
+            )
 
     for client_name, path, ok in results:
         if ok:
