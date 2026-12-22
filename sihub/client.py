@@ -366,3 +366,35 @@ class APIClient:
             )
             resp.raise_for_status()
             return resp.json()
+
+
+    def report_diagnostic(
+        self,
+        device_id: str,
+        device_token: str,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                f"{self.base_url}/clients/devices/{device_id}/diagnostics",
+                json=payload,
+                headers={"X-Device-Token": device_token},
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    def get_diagnostic_findings(
+        self,
+        device_id: str,
+        device_token: str,
+        server_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        params = {"server_name": server_name} if server_name else {}
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(
+                f"{self.base_url}/clients/diagnostics",
+                params=params,
+                headers={"X-Device-Id": device_id, "X-Device-Token": device_token},
+            )
+            resp.raise_for_status()
+            return resp.json()

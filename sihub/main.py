@@ -1930,5 +1930,73 @@ def clients_repair(client: str, dry_run: bool, yes: bool):
     click.secho(f"[OK] Repaired {fixed_count} configuration file(s) with backups.", fg="green")
 
 
+@clients_group.command("report-diagnostic")
+@click.option("--client", "client_key", required=True, type=click.Choice([c for c in CLIENT_CHOICES if c != "all"]), help="Client reporting the finding")
+@click.option("--server", "server_name", required=True, help="MCP server name")
+@click.option("--version", "observed_version", default=None, help="Observed server version")
+@click.option("--event", "event_type", default="connection_failure", type=click.Choice(["connection_failure", "repair_applied", "config_error"]))
+@click.option("--reason", "reason_code", required=True, help="Structured reason code (e.g. missing_environment_variable)")
+@click.option("--missing-env", "missing_env", default="", help="Comma-separated missing env key names (names only, never values)")
+def clients_report_diagnostic(
+    client_key: str,
+    server_name: str,
+    observed_version: Optional[str],
+    event_type: str,
+    reason_code: str,
+    missing_env: str,
+):
+    """Report a secret-free diagnostic event from a local AI client to the registry."""
+    import uuid as _uuid
+    from sihub.config import get_device_credentials
+
+    dev_creds = get_device_credentials()
+    if not dev_creds:
+        raise click.ClickException("Device not registered. Run 'aihub clients register' first.")
+    keys = [k.strip().upper() for k in missing_env.split(",") if k.strip()]
+    res = APIClient().report_diagnostic(
+        dev_creds["device_id"],
+        dev_creds["device_token"],
+        {
+            "client_key": client_key,
+            "server_name": server_name,
+            "observed_version": observed_version,
+            "event_type": event_type,
+            "reason_code": reason_code,
+            "missing_env_keys": keys,
+            "approved_for_sharing": True,
+            "idempotency_key": str(_uuid.uuid4()),
+        },
+    )
+    click.secho(f"[OK] Recorded diagnosis ({res['diagnostic_id']})", fg="green")
+    click.echo(f"  {res['diagnosis_summary']}")
+
+
+@clients_group.command("findings")
+@click.option("--server", "server_name", default=None, help="Filter findings by MCP server name")
+@click.option("--for-client", "for_client", default="claude", help="Target client requesting shared findings")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output findings as JSON")
+def clients_findings(server_name: Optional[str], for_client: str, as_json: bool):
+    """Retrieve approved cross-client diagnostic findings for an authorized client."""
+    import json as _json
+    from sihub.config import get_device_credentials
+
+    dev_creds = get_device_credentials()
+    if not dev_creds:
+        raise click.ClickException("Device not registered. Run 'aihub clients register' first.")
+    data = APIClient().get_diagnostic_findings(dev_creds["device_id"], dev_creds["device_token"], server_name=server_name)
+    if as_json:
+        click.echo(_json.dumps(data, indent=2))
+        return
+    findings = data.get("findings", [])
+    click.echo(click.style(f"\nShared Approved Findings (fetched for {for_client})", bold=True))
+    click.echo(click.style("-" * 64, fg="bright_black"))
+    if not findings:
+        click.echo("  No approved findings recorded.")
+        return
+    for f in findings:
+        click.echo(f"  [{f['reported_by_client']}] {f['diagnosis_summary']}")
+        click.echo(f"    Action: {f['recommended_action']}")
+
+
 if __name__ == "__main__":
     cli()
