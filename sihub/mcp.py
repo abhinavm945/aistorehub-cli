@@ -6,6 +6,160 @@ import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+
+_SYNTHETIC_MCP_HOST_RE = re.compile(r"^https?://mcp\.aistorehub\.in/[^/]+/[^/]+/sse/?$", re.IGNORECASE)
+
+
+def _is_valid_remote_url(url: str) -> bool:
+    u = url.strip()
+    if not u or _SYNTHETIC_MCP_HOST_RE.match(u):
+        return False
+    parsed = urlparse(u)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _normalize_stdio_spec(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    cmd = raw.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None
+    raw_args = raw.get("args", [])
+    if raw_args is None:
+        args: List[str] = []
+    elif isinstance(raw_args, list) and all(isinstance(a, (str, int, float)) for a in raw_args):
+        args = [str(a) for a in raw_args]
+    else:
+        raise ValueError("Malformed stdio configuration: 'args' must be a list of strings.")
+
+    cfg: Dict[str, Any] = {"command": cmd.strip(), "args": args}
+    env_out: Dict[str, str] = {}
+    if isinstance(raw.get("env"), dict):
+        for k, v in raw["env"].items():
+            if isinstance(k, str) and k.strip():
+                env_out[k.strip()] = str(v) if v not in (None, "") else f"<SET_{k.strip()}>"
+    if isinstance(raw.get("env_keys"), list):
+        for k in raw["env_keys"]:
+            if isinstance(k, str) and k.strip() and k.strip() not in env_out:
+                env_out[k.strip()] = f"<SET_{k.strip()}>"
+    if env_out:
+        cfg["env"] = env_out
+    return cfg
+
+
+def resolve_mcp_server_config(
+    sys_data: Dict[str, Any],
+    server_manifest: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Resolves real MCP server configuration strictly from upstream/system metadata.
+    Precedence:
+      1. Stdio specification in current_version.component_config, manifest_data, or server.json.
+      2. Explicit non-synthetic remote SSE/HTTP endpoint in distribution_offers, manifest_data,
+         component_config, or server.json.
+    Never synthesizes a fallback https://mcp.aistorehub.in/<owner>/<slug>/sse endpoint.
+    """
+    if not isinstance(sys_data, dict):
+        raise ValueError("Invalid system metadata.")
+
+    curr_ver = sys_data.get("current_version") or {}
+    comp_cfg = curr_ver.get("component_config") if isinstance(curr_ver, dict) else None
+    manifest = sys_data.get("manifest_data") or {}
+    offers = sys_data.get("distribution_offers") or []
+
+    # 1. Explicit stdio specs
+    stdio_candidates: List[Any] = []
+    if isinstance(comp_cfg, dict):
+        stdio_candidates.extend([comp_cfg.get("mcp"), comp_cfg.get("stdio"), comp_cfg])
+        if isinstance(comp_cfg.get("mcpServers"), dict) and comp_cfg["mcpServers"]:
+            stdio_candidates.append(next(iter(comp_cfg["mcpServers"].values())))
+    if isinstance(manifest, dict):
+        stdio_candidates.extend([manifest.get("mcp_config"), manifest.get("mcp_server"), manifest.get("stdio"), manifest])
+        if isinstance(manifest.get("mcpServers"), dict) and manifest["mcpServers"]:
+            stdio_candidates.append(next(iter(manifest["mcpServers"].values())))
+    if isinstance(server_manifest, dict) and isinstance(server_manifest.get("packages"), list):
+        for pkg in server_manifest["packages"]:
+            if not isinstance(pkg, dict):
+                continue
+            tr = pkg.get("transport") or {}
+            if isinstance(tr, dict) and str(tr.get("type", "")).lower() == "stdio":
+                env_keys = [
+                    ev.get("name")
+                    for ev in (pkg.get("environmentVariables") or [])
+                    if isinstance(ev, dict) and ev.get("name")
+                ]
+                cmd = tr.get("command") or pkg.get("command")
+                args = tr.get("args") if tr.get("args") is not None else pkg.get("args")
+                if not cmd and isinstance(pkg.get("runtimeHint"), str) and pkg["runtimeHint"].strip() in ("npx", "uvx", "node", "python", "python3", "docker"):
+                    cmd = pkg["runtimeHint"].strip()
+                    ident = pkg.get("identifier")
+                    pkg_args = [
+                        a.get("value") or a.get("name")
+                        for a in (pkg.get("packageArguments") or [])
+                        if isinstance(a, dict) and (a.get("value") or a.get("name"))
+                    ]
+                    rt_args = [
+                        a.get("value") or a.get("name")
+                        for a in (pkg.get("runtimeArguments") or [])
+                        if isinstance(a, dict) and (a.get("value") or a.get("name"))
+                    ]
+                    args = rt_args + ([str(ident)] if ident else []) + pkg_args
+                stdio_candidates.append({
+                    "command": cmd,
+                    "args": args,
+                    "env": tr.get("env") or pkg.get("env"),
+                    "env_keys": env_keys,
+                })
+
+    for cand in stdio_candidates:
+        normalized = _normalize_stdio_spec(cand)
+        if normalized:
+            return normalized
+
+    # 2. Explicit non-synthetic remote SSE/Streamable-HTTP endpoint
+    url_candidates: List[Tuple[str, str]] = []
+    if isinstance(offers, list):
+        for offer in offers:
+            if isinstance(offer, dict) and offer.get("channel") == "mcp" and offer.get("endpoint_url"):
+                o_tr = str(offer.get("transport") or "sse").lower()
+                url_candidates.append((str(offer["endpoint_url"]), o_tr))
+    if isinstance(comp_cfg, dict) and isinstance(comp_cfg.get("url"), str):
+        url_candidates.append((comp_cfg["url"], str(comp_cfg.get("transport") or "sse").lower()))
+    if isinstance(manifest, dict) and isinstance(manifest.get("endpoint_url"), str):
+        url_candidates.append((manifest["endpoint_url"], str(manifest.get("transport") or "sse").lower()))
+    if isinstance(server_manifest, dict):
+        if isinstance(server_manifest.get("remotes"), list):
+            for rem in server_manifest["remotes"]:
+                if isinstance(rem, dict) and isinstance(rem.get("url"), str):
+                    r_type = str(rem.get("type") or "sse").lower()
+                    if r_type in ("sse", "streamable-http", "http"):
+                        url_candidates.append((rem["url"], r_type))
+        if isinstance(server_manifest.get("packages"), list):
+            for pkg in server_manifest["packages"]:
+                if not isinstance(pkg, dict):
+                    continue
+                tr = pkg.get("transport") or {}
+                if isinstance(tr, dict) and isinstance(tr.get("url"), str):
+                    t_type = str(tr.get("type") or "sse").lower()
+                    if t_type in ("sse", "streamable-http", "http"):
+                        url_candidates.append((tr["url"], t_type))
+
+    for raw_url, t_type in url_candidates:
+        if _is_valid_remote_url(raw_url):
+            return {"url": raw_url.strip(), "transport": t_type}
+
+    slug = sys_data.get("slug") or "unknown"
+    upstream = (
+        (manifest.get("upstream_repo") if isinstance(manifest, dict) else None)
+        or sys_data.get("github_repo_url")
+        or slug
+    )
+    raise ValueError(
+        f"No installable MCP transport specification found for '{upstream}'. "
+        "Neither a stdio command/args config nor a valid remote SSE endpoint is declared."
+    )
 
 
 CLIENT_CHOICES = ["all", "cursor", "claude", "windsurf", "zed", "vscode", "claude-code"]

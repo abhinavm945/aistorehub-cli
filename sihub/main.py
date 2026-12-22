@@ -27,6 +27,7 @@ from .mcp import (
     lint_mcp_configs,
     list_mcp_servers,
     remove_mcp_config,
+    resolve_mcp_server_config,
     rollback_mcp_config,
 )
 from .packager import inspect_directory, create_bundle_zip
@@ -430,33 +431,39 @@ def mcp(
         click.secho("\nRestart your AI client to apply changes.", fg="bright_white", bold=True)
         return
 
-    # Install / Inject
+    # Install / Inject using real upstream/system transport (never fabricate SSE)
     api = APIClient()
     click.echo(f"Fetching MCP configuration for {owner}/{system_slug}...")
 
-    server_url = f"https://mcp.aistorehub.in/{owner}/{system_slug}/sse"
     try:
         sys_data = api.get_system(owner=owner, system_slug=system_slug)
-        offers = sys_data.get("distribution_offers", [])
-        mcp_offer = next((o for o in offers if o.get("channel") == "mcp"), None)
-        if mcp_offer and mcp_offer.get("endpoint_url"):
-            server_url = mcp_offer["endpoint_url"]
-    except Exception:
-        # Proceed with canonical url
-        pass
+    except Exception as exc:
+        click.secho(f"Error: Could not resolve '{actual_target}' from AIStoreHub: {exc}", fg="red", bold=True)
+        sys.exit(1)
 
-    server_config = {
-        "url": server_url,
-        "transport": "sse",
-    }
+    resolved_owner = sys_data.get("owner_username") or owner
+    resolved_slug = sys_data.get("slug") or system_slug
+    manifest = sys_data.get("manifest_data") or {}
+    upstream_repo = manifest.get("upstream_repo") or ""
+    server_key = upstream_repo if "/" in str(upstream_repo) else resolved_slug
+    server_manifest = api.get_mcp_server_manifest(owner=resolved_owner, system_slug=resolved_slug)
 
-    click.secho(f"Safety Notice: Auto-configuring MCP server '{system_slug}' for your local AI client.", fg="cyan")
-    click.echo("Local configuration files will be safely updated (with timestamped *.bak backups created).")
+    try:
+        server_config = resolve_mcp_server_config(sys_data, server_manifest=server_manifest)
+    except ValueError as cfg_err:
+        click.secho(f"Error: {cfg_err}", fg="red", bold=True)
+        gh_url = sys_data.get("github_repo_url") or manifest.get("original_repo_url")
+        if gh_url:
+            click.echo(f"Inspect upstream documentation at {gh_url} for manual MCP configuration.")
+        sys.exit(1)
+
+    click.secho(f"Safety Notice: Configuring MCP server '{server_key}' for your local AI client (without executing the server).", fg="cyan")
+    click.echo("Local configuration files will be safely updated (timestamped *.bak backups created; existing env secrets preserved).")
 
     import platform as _plat
     os_name = _plat.system().lower() or "unknown"
-    results = inject_mcp_config(system_slug, server_config, target_client=target_client)
-    sys_id = sys_data.get("id") if "sys_data" in locals() and sys_data else None
+    results = inject_mcp_config(server_key, server_config, target_client=target_client)
+    sys_id = sys_data.get("id") if sys_data else None
     if not results:
         click.secho("No supported AI clients detected on your machine.", fg="yellow")
         if sys_id:
@@ -478,6 +485,29 @@ def mcp(
             click.echo(f"  Location: {path}")
         else:
             click.secho(f"✗ Failed to configure {client_name} at {path}", fg="red")
+
+    # Report any environment variables that still require user-provided values
+    missing_env_keys: List[str] = []
+    for _c_name, path, ok in results:
+        if not ok or not path.exists():
+            continue
+        try:
+            import json as _json
+            cfg_obj = _json.loads(path.read_text(encoding="utf-8"))
+            srvs = cfg_obj.get("mcpServers") or cfg_obj.get("servers") or {}
+            srv_env = (srvs.get(server_key) or {}).get("env") or {}
+            for k, v in srv_env.items():
+                if isinstance(v, str) and (v.startswith("<SET_") or "YOUR_" in v.upper()):
+                    if k not in missing_env_keys:
+                        missing_env_keys.append(k)
+        except Exception:
+            pass
+    if missing_env_keys:
+        click.secho(
+            f"\nAction Required: Set required environment variable(s) in your client config: {', '.join(missing_env_keys)}",
+            fg="yellow",
+            bold=True,
+        )
 
     click.secho("\nRestart your AI client to start using the tools!", fg="bright_white", bold=True)
 
@@ -515,37 +545,76 @@ def info(target: str):
     sys_type = data.get("type", "unknown")
     desc = data.get("description", "No description provided.")
     curr_ver = data.get("current_version") or {}
-    ver_str = curr_ver.get("version") or data.get("latest_version") or "1.0.0"
-    license_str = data.get("license") or "Custom"
+    ver_str = curr_ver.get("version") or data.get("latest_version") or "unknown"
+    license_str = data.get("license") or "Unknown"
     manifest = data.get("manifest_data") or {}
-    prov_type = manifest.get("provenance_type")
-    orig_repo = manifest.get("original_repo_url") or data.get("github_repo_url")
-    orig_maintainer = manifest.get("original_maintainer")
-    is_claimed = manifest.get("is_claimed", False)
+    orig_repo = data.get("github_repo_url") or manifest.get("original_repo_url")
+    upstream_repo = manifest.get("upstream_repo")
+    if not upstream_repo and isinstance(orig_repo, str) and "github.com/" in orig_repo:
+        upstream_repo = orig_repo.split("github.com/", 1)[1].rstrip("/").removesuffix(".git")
+    canonical_ref = upstream_repo or f"{data.get('owner_username', owner)}/{data.get('slug', system_slug)}"
+    is_fork = bool(manifest.get("is_fork")) or (manifest.get("is_canonical") is False)
+    is_claimed = bool(manifest.get("is_claimed", False))
+    claimed_user = manifest.get("verified_github_username") or manifest.get("claimed_by_username")
     instructions = curr_ver.get("instructions") or ""
 
+    resolved_owner = data.get("owner_username") or owner
+    resolved_repo = data.get("repository_slug") or repo or "catalog"
+    resolved_slug = data.get("slug") or system_slug
+
+    # Check real transport availability without fabricating URLs
+    server_manifest = api.get_mcp_server_manifest(owner=resolved_owner, system_slug=resolved_slug)
+    try:
+        resolved_cfg = resolve_mcp_server_config(data, server_manifest=server_manifest)
+        if "command" in resolved_cfg:
+            args_str = " ".join(resolved_cfg.get("args") or [])
+            transport_line = f"stdio ({resolved_cfg['command']}{(' ' + args_str) if args_str else ''})"
+        else:
+            transport_line = f"{resolved_cfg.get('transport', 'sse')} ({resolved_cfg.get('url')})"
+    except ValueError:
+        transport_line = "Unconfigured (no stdio or remote SSE transport declared)"
+
+    sec_report = api.get_security_report(owner=resolved_owner, system_slug=resolved_slug, repo=resolved_repo)
+    audit_summary = (sec_report or {}).get("audit_summary") or {}
+
     click.echo("\n" + "=" * 78)
-    click.secho(f"{name} (v{ver_str}) [{sys_type}]", fg="bright_white", bold=True)
+    click.secho(f"{canonical_ref} - {name} (v{ver_str}) [{sys_type}]", fg="bright_white", bold=True)
     click.echo("=" * 78)
     click.echo(f"Description: {desc}")
-    click.echo(f"License:     {license_str.upper()}")
-    if prov_type == "community_imported":
-        click.secho(f"Provenance:  Open-source community project", fg="cyan")
-        if orig_maintainer:
-            click.echo(f"Maintainer:  @{orig_maintainer}")
-        if orig_repo:
-            click.echo(f"Upstream:    {orig_repo}")
-        claim_label = "Claimed by verified maintainer" if is_claimed else "Unclaimed (Author can claim on AIStoreHub)"
-        click.echo(f"Claim State: {claim_label}")
+    click.echo(f"License:     {str(license_str).upper()}")
+    click.echo(f"Upstream:    {orig_repo or 'Not declared'}")
+    if is_fork:
+        canon_target = manifest.get("canonical_repo") or "canonical upstream"
+        click.secho(f"Fork Notice: Non-canonical fork (canonical: {canon_target})", fg="yellow")
+    claim_label = (
+        f"Claimed (@{claimed_user})" if is_claimed and claimed_user else
+        ("Claimed" if is_claimed else "Unclaimed Index (author can claim on AIStoreHub)")
+    )
+    click.echo(f"Claim State: {claim_label}")
+    click.echo(f"Transport:   {transport_line}")
+
+    if audit_summary:
+        screened = audit_summary.get("files_screened")
+        total_f = audit_summary.get("total_repo_files")
+        risk_lbl = audit_summary.get("risk_label") or "Static pattern screen recorded"
+        scan_dt = audit_summary.get("scan_date") or "unknown date"
+        c_sha = audit_summary.get("commit_sha") or "unpinned"
+        scope = f"{screened}/{total_f} files" if (screened is not None and total_f) else (f"{screened} files" if screened is not None else "unknown scope")
+        click.echo(f"Screening:   Static Screened ({scope}, {scan_dt}, commit {c_sha}) - {risk_lbl}")
+    else:
+        click.echo("Screening:   Not yet screened (no verified audit record)")
 
     if instructions:
         click.echo("\n--- Installation & Quickstart ---")
         click.secho(instructions.strip(), fg="green")
         click.echo("---------------------------------")
 
-    slug_ref = f"{data.get('owner_username', owner)}/{data.get('repository_slug', 'catalog')}/{data.get('slug', system_slug)}"
-    click.echo(f"\nPull bundle:   aistorehub pull {slug_ref}")
-    click.echo(f"View on web:   https://aistorehub.in/{slug_ref}")
+    listing_url = f"https://www.aistorehub.in/{resolved_owner}/{resolved_repo}/{resolved_slug}"
+    if str(sys_type).lower() == "mcp_server":
+        click.echo(f"\nInstall MCP:   aihub mcp install {canonical_ref} --client cursor")
+    else:
+        click.echo(f"\nInspect:       aihub info {canonical_ref}")
+    click.echo(f"View on web:   {listing_url}")
     click.echo("=" * 78 + "\n")
 
 

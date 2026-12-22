@@ -195,6 +195,37 @@ class APIClient:
                     raise Exception(f"Upload failed ({resp.status_code}): {err_detail}")
                 return resp.json()
 
+    def get_mcp_server_manifest(self, owner: str, system_slug: str) -> Optional[Dict[str, Any]]:
+        clean_owner = owner.lstrip("@") or "community"
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.get(
+                    f"{self.base_url}/mcp/servers/{clean_owner}/{system_slug}/server.json",
+                    headers=self._headers(),
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return data if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
+    def get_security_report(self, owner: str, system_slug: str, repo: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        clean_owner = owner.lstrip("@") or "community"
+        clean_repo = repo or "catalog"
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.get(
+                    f"{self.base_url}/systems/{clean_owner}/{clean_repo}/{system_slug}/security-report",
+                    headers=self._headers(),
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return data if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
     def create_system(self, data: Dict[str, Any]) -> Dict[str, Any]:
         with httpx.Client(timeout=30.0) as client:
             resp = client.post(
