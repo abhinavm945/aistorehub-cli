@@ -218,6 +218,9 @@ def test_cli_clients_and_mcp_install_all_clients_never_execute_servers(tmp_path,
     mock_api = MagicMock()
     mock_api.get_system.return_value = sys_payload
     mock_api.get_mcp_server_manifest.return_value = None
+    mock_api.get_diagnostic_findings.return_value = {
+        "findings": [{"reported_by_client": "cursor", "diagnosis_summary": "Prior missing MD_ALLOWED_PATHS noticed"}]
+    }
 
     runner = CliRunner()
     with patch("sihub.main.APIClient", return_value=mock_api), patch(
@@ -270,6 +273,9 @@ def test_interactive_target_selection_installs_only_chosen_clients(tmp_path, mon
     mock_api = MagicMock()
     mock_api.get_system.return_value = sys_payload
     mock_api.get_mcp_server_manifest.return_value = None
+    mock_api.get_diagnostic_findings.return_value = {
+        "findings": [{"reported_by_client": "cursor", "diagnosis_summary": "Prior missing MD_ALLOWED_PATHS noticed"}]
+    }
 
     runner = CliRunner()
     with patch("sihub.main.APIClient", return_value=mock_api):

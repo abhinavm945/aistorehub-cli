@@ -464,6 +464,24 @@ def mcp(
     click.secho(f"Safety Notice: Configuring MCP server '{server_key}' for your local AI client (without executing the server).", fg="cyan")
     click.echo("Local configuration files will be safely updated (timestamped *.bak backups created; existing env secrets preserved).")
 
+    # Pre-flight cross-client diagnostic warning when device is registered
+    from sihub.config import get_device_credentials
+    _preflight_dev = get_device_credentials()
+    if _preflight_dev:
+        try:
+            _findings_res = api.get_diagnostic_findings(
+                _preflight_dev["device_id"],
+                _preflight_dev["device_token"],
+                server_name=server_key,
+            )
+            for _f in (_findings_res.get("findings") or [])[:2]:
+                click.secho(
+                    f"Cross-Client Notice [{_f.get('reported_by_client', 'client')}]: {_f.get('diagnosis_summary', '')}",
+                    fg="yellow",
+                )
+        except Exception:
+            pass
+
     import platform as _plat
     from sihub.adapters import detect_all_clients, detect_transport, get_adapter
     from sihub.config import get_device_credentials
@@ -1928,6 +1946,29 @@ def clients_repair(client: str, dry_run: bool, yes: bool):
     repaired = lint_mcp_configs(target_client=client, auto_fix=True)
     fixed_count = sum(1 for r in repaired if r.fixed)
     click.secho(f"[OK] Repaired {fixed_count} configuration file(s) with backups.", fg="green")
+    if fixed_count > 0:
+        import uuid as _uuid
+        from sihub.config import get_device_credentials
+        _dev_creds = get_device_credentials()
+        if _dev_creds:
+            try:
+                _api = APIClient()
+                for _rep in repaired:
+                    if _rep.fixed:
+                        _api.report_diagnostic(
+                            _dev_creds["device_id"],
+                            _dev_creds["device_token"],
+                            {
+                                "client_key": _rep.client_name.split(" ")[0].lower(),
+                                "server_name": "mcp-config",
+                                "event_type": "repair_applied",
+                                "reason_code": "repair_applied",
+                                "approved_for_sharing": True,
+                                "idempotency_key": str(_uuid.uuid4()),
+                            },
+                        )
+            except Exception:
+                pass
 
 
 @clients_group.command("report-diagnostic")
