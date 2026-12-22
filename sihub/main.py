@@ -1492,15 +1492,39 @@ def team_sync(lockfile_path: Path, client: str, dry_run: bool):
 
 @team_group.command("pull")
 @click.argument("slug")
-@click.option("--token", "team_token", envvar="AISTOREHUB_TEAM_TOKEN", required=True, help="Team read/owner token (or set AISTOREHUB_TEAM_TOKEN)")
+@click.option("--token-stdin", is_flag=True, default=False, help="Read team token securely from stdin (recommended)")
+@click.option("--interactive", "-i", is_flag=True, default=False, help="Prompt for team token with hidden input")
+@click.option("--token", "team_token", envvar="AISTOREHUB_TEAM_TOKEN", default=None, help="Team read/owner token (prefer AISTOREHUB_TEAM_TOKEN or --token-stdin)")
 @click.option("--api-url", default=DEFAULT_API_URL, help="AIStoreHub API base URL")
 @click.option("--out", "out_path", default="aistorehub.lock.json", type=click.Path(path_type=Path), help="Where to save downloaded lockfile")
 @click.option("--apply", "do_apply", is_flag=True, default=False, help="Immediately sync approved servers into local AI clients")
 @click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target client(s) when --apply is set")
-def team_pull(slug: str, team_token: str, api_url: str, out_path: Path, do_apply: bool, client: str):
+def team_pull(
+    slug: str,
+    token_stdin: bool,
+    interactive: bool,
+    team_token: Optional[str],
+    api_url: str,
+    out_path: Path,
+    do_apply: bool,
+    client: str,
+):
     """Download a team's approved lockfile from AIStoreHub and optionally sync it locally."""
     import json as _json
     import httpx
+
+    if token_stdin:
+        team_token = sys.stdin.read().strip()
+    elif interactive:
+        team_token = click.prompt("Enter team token", hide_input=True).strip()
+    elif team_token and not os.environ.get("AISTOREHUB_TEAM_TOKEN"):
+        click.secho(
+            "Security notice: passing --token on the command line may be logged in shell history. "
+            "Prefer AISTOREHUB_TEAM_TOKEN, --token-stdin, or --interactive.",
+            fg="yellow",
+        )
+    if not team_token:
+        raise click.ClickException("Missing team token. Set AISTOREHUB_TEAM_TOKEN, or pass --token-stdin / --interactive.")
 
     url = f"{api_url.rstrip('/')}/teams/{slug}/lockfile"
     resp = httpx.get(url, headers={"X-Team-Token": team_token}, timeout=20.0)
