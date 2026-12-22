@@ -284,3 +284,85 @@ class APIClient:
                     err_detail = resp.text
                 raise Exception(f"Repository creation failed ({resp.status_code}): {err_detail}")
             return resp.json()
+
+
+    # ------------------------------------------------------------------
+    # Phase 4 P0: Device & Universal Client Registry Methods (Secret-Free)
+    # ------------------------------------------------------------------
+
+    def register_device(
+        self,
+        device_name: str,
+        os_name: str,
+        os_version: str = "",
+        cli_version: str = "",
+    ) -> Dict[str, Any]:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                f"{self.base_url}/clients/devices",
+                json={
+                    "device_name": device_name,
+                    "os_name": os_name,
+                    "os_version": os_version,
+                    "cli_version": cli_version,
+                },
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    def upload_capabilities(self, device_id: str, device_token: str, capabilities: List[Dict[str, Any]]) -> Dict[str, Any]:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.put(
+                f"{self.base_url}/clients/devices/{device_id}/capabilities",
+                json={"capabilities": capabilities},
+                headers={"X-Device-Token": device_token},
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    def upload_device_status(
+        self,
+        device_id: str,
+        device_token: str,
+        installations: List[Dict[str, Any]],
+        team_id: Optional[str] = None,
+        sync_status: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.put(
+                f"{self.base_url}/clients/devices/{device_id}/status",
+                json={
+                    "installations": installations,
+                    "team_id": team_id,
+                    "sync_status": sync_status,
+                },
+                headers={"X-Device-Token": device_token},
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    def get_sync_plan(self, device_id: str, device_token: str, team_slug: str, team_token: str) -> Dict[str, Any]:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(
+                f"{self.base_url}/clients/devices/{device_id}/sync-plan",
+                params={"team_slug": team_slug},
+                headers={"X-Device-Token": device_token, "X-Team-Token": team_token},
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    def record_client_operation(
+        self,
+        device_id: str,
+        device_token: str,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                f"{self.base_url}/clients/devices/{device_id}/operations",
+                json=payload,
+                headers={"X-Device-Token": device_token},
+            )
+            resp.raise_for_status()
+            return resp.json()

@@ -1700,20 +1700,72 @@ def clients_status(as_json: bool):
     click.echo("")
 
 
+@clients_group.command("register")
+@click.option("--name", "device_name", default=None, help="Friendly device name")
+def clients_register(device_name: Optional[str]):
+    """Register this machine as an AIStoreHub Client Device and upload detected capabilities."""
+    import platform as _plat
+    from sihub import __version__ as cli_ver
+    from sihub.adapters import detect_all_clients
+    from sihub.config import set_device_credentials
+
+    api = APIClient()
+    name = device_name or f"{_plat.node() or 'workstation'} ({_plat.system()})"
+    reg = api.register_device(
+        device_name=name,
+        os_name=_plat.system().lower() or "unknown",
+        os_version=_plat.release() or "",
+        cli_version=cli_ver,
+    )
+    set_device_credentials(reg["device_id"], reg["device_token"], device_name=name)
+    caps = [
+        {
+            "client_key": d.client_key,
+            "installed": d.installed,
+            "config_exists": d.config_exists,
+            "supported_transports": list(d.supported_transports),
+        }
+        for d in detect_all_clients()
+    ]
+    api.upload_capabilities(reg["device_id"], reg["device_token"], caps)
+    click.secho(f"[OK] Registered device '{name}' (id: {reg['device_id']})", fg="green")
+
+
 @clients_group.command("sync")
 @click.option("--lockfile", "lockfile_path", default="aistorehub.lock.json", type=click.Path(path_type=Path), help="Path to approved lockfile")
+@click.option("--team", "team_slug", default=None, help="Team Catalogue slug to sync from")
+@click.option("--token-stdin", is_flag=True, default=False, help="Read team token from stdin")
 @click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target client (or all detected)")
 @click.option("--dry-run", is_flag=True, default=False, help="Preview desired vs observed reconciliation plan")
 @click.option("--yes", "-y", is_flag=True, default=False, help="Apply reconciliation without prompt")
-def clients_sync(lockfile_path: Path, client: str, dry_run: bool, yes: bool):
+def clients_sync(lockfile_path: Path, team_slug: Optional[str], token_stdin: bool, client: str, dry_run: bool, yes: bool):
     """Reconcile local client configurations against approved desired state."""
     import json as _json
+    import uuid as _uuid
     from sihub.adapters import get_adapter
+    from sihub.config import get_device_credentials
     from sihub.mcp import reconcile_desired_vs_observed
 
-    if not lockfile_path.exists():
-        raise click.ClickException(f"Lockfile not found: {lockfile_path}")
-    data = _json.loads(lockfile_path.read_text(encoding="utf-8"))
+    dev_creds = get_device_credentials()
+    team_id: Optional[str] = None
+    desired_rev: Optional[str] = None
+
+    if team_slug:
+        tok = sys.stdin.read().strip() if token_stdin else os.environ.get("AISTOREHUB_TEAM_TOKEN", "").strip()
+        if not tok:
+            raise click.ClickException("Missing team token. Set AISTOREHUB_TEAM_TOKEN or pass --token-stdin.")
+        if not dev_creds:
+            raise click.ClickException("Device not registered. Run 'aihub clients register' first.")
+        api = APIClient()
+        plan_resp = api.get_sync_plan(dev_creds["device_id"], dev_creds["device_token"], team_slug, tok)
+        team_id = plan_resp.get("team_id")
+        desired_rev = plan_resp.get("desired_state_revision")
+        data = {"servers": [{**s, "status": "approved"} for s in plan_resp.get("desired_servers", [])]}
+    else:
+        if not lockfile_path.exists():
+            raise click.ClickException(f"Lockfile not found: {lockfile_path}")
+        data = _json.loads(lockfile_path.read_text(encoding="utf-8"))
+
     targets = None if client == "all" else [client]
     plan = reconcile_desired_vs_observed(data, target_clients=targets)
 
@@ -1729,12 +1781,39 @@ def clients_sync(lockfile_path: Path, client: str, dry_run: bool, yes: bool):
         click.echo("Sync cancelled.")
         return
 
+    per_client: Dict[str, Any] = {}
+    succ = 0
+    fail = 0
     for item in pending:
         res = get_adapter(item["client_key"]).write_config(item["server"], item["config"], preserve_existing_env=True)
+        per_client[f"{item['client_key']}:{item['server']}"] = {
+            "status": "succeeded" if res.success else "failed",
+            "verified": res.verified,
+        }
         if res.success:
+            succ += 1
             click.secho(f"  [OK] {item['server']} -> {res.display_name}", fg="green")
         else:
+            fail += 1
             click.secho(f"  [ERR] {item['server']} -> {res.display_name}: {res.error}", fg="red")
+
+    if dev_creds:
+        overall = "succeeded" if succ > 0 and fail == 0 else "partial_failure" if succ > 0 else "failed"
+        try:
+            APIClient().record_client_operation(
+                dev_creds["device_id"],
+                dev_creds["device_token"],
+                {
+                    "team_id": team_id,
+                    "operation_type": "sync",
+                    "idempotency_key": str(_uuid.uuid4()),
+                    "desired_state_revision": desired_rev,
+                    "overall_status": overall,
+                    "per_client_results": per_client,
+                },
+            )
+        except Exception:
+            pass
 
 
 @clients_group.command("repair")

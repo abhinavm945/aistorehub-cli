@@ -195,3 +195,42 @@ def set_telemetry(enabled: bool) -> None:
     cfg = get_config()
     cfg["telemetry"] = bool(enabled)
     save_config(cfg)
+
+
+DEVICE_CREDS_FILE = CONFIG_DIR / "device_credentials.json"
+
+
+def set_device_credentials(device_id: str, device_token: str, device_name: str = "") -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(DEVICE_CREDS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"device_id": device_id, "device_token": device_token}, f)
+    _set_restrictive_permissions(DEVICE_CREDS_FILE)
+    cfg = get_config()
+    cfg["device"] = {"device_id": device_id, "device_name": device_name}
+    save_config(cfg)
+
+
+def get_device_credentials() -> Optional[Dict[str, str]]:
+    env_id = os.environ.get("AISTOREHUB_DEVICE_ID")
+    env_tok = os.environ.get("AISTOREHUB_DEVICE_TOKEN")
+    if env_id and env_tok:
+        return {"device_id": env_id.strip(), "device_token": env_tok.strip()}
+    if DEVICE_CREDS_FILE.exists():
+        try:
+            data = json.loads(DEVICE_CREDS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("device_id") and data.get("device_token"):
+                return {"device_id": str(data["device_id"]), "device_token": str(data["device_token"])}
+        except Exception:
+            pass
+    return None
+
+
+def clear_device_credentials() -> None:
+    try:
+        if DEVICE_CREDS_FILE.exists():
+            DEVICE_CREDS_FILE.unlink()
+    except Exception:
+        pass
+    cfg = get_config()
+    cfg.pop("device", None)
+    save_config(cfg)
