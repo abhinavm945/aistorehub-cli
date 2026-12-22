@@ -17,7 +17,18 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from .config import get_config, set_token, clear_auth, get_token, DEFAULT_API_URL
 from .client import APIClient
-from .mcp import inject_mcp_config, list_mcp_servers, remove_mcp_config, lint_mcp_configs
+from .mcp import (
+    CLIENT_CHOICES,
+    apply_team_lockfile,
+    build_doctor_report,
+    export_team_lockfile,
+    format_doctor_markdown,
+    inject_mcp_config,
+    lint_mcp_configs,
+    list_mcp_servers,
+    remove_mcp_config,
+    rollback_mcp_config,
+)
 from .packager import inspect_directory, create_bundle_zip
 
 
@@ -1304,14 +1315,14 @@ def report(target: str, reason: str, urgent: bool):
 
 
 @cli.command("lint")
-@click.option("--client", "-c", default="all", type=click.Choice(["all", "cursor", "claude", "windsurf", "zed"]), help="Target AI client to diagnose")
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target AI client to diagnose")
 @click.option("--file", "-f", "custom_file", type=click.Path(exists=True, path_type=Path), help="Path to a custom JSON configuration file to validate")
 @click.option("--fix", is_flag=True, default=False, help="Automatically clean trailing commas and strip broken comments")
 def lint(client: str, custom_file: Optional[Path], fix: bool):
     """
     Diagnose & validate local MCP server configurations.
     Scans for broken JSON syntax, missing binaries, invalid relative paths,
-    and unpopulated API key placeholders before your IDE crashes.
+    unpinned npx packages, and unpopulated API key placeholders.
     """
     click.echo(click.style("\nAIStoreHub MCP Diagnostics & Schema Linter", bold=True))
     click.echo(click.style("-" * 48, fg="bright_black"))
@@ -1339,12 +1350,13 @@ def lint(client: str, custom_file: Optional[Path], fix: bool):
         click.echo(click.style(f"  Location: {rep.path}", fg="bright_black"))
         
         if rep.fixed:
-            click.echo(click.style("  [FIXED] Auto-repaired trailing commas/comments. Backup created at .bak", fg="green"))
+            bak_label = rep.backup_path.name if rep.backup_path else ".bak"
+            click.echo(click.style(f"  [FIXED] Auto-repaired trailing commas/comments. Backup: {bak_label}", fg="green"))
 
         if not rep.valid_json:
             total_errors += 1
             click.echo(click.style(f"  [ERROR] Broken JSON syntax: {rep.syntax_error}", fg="red"))
-            click.echo("  Fix tip: Run 'aihub lint --fix' to automatically clean trailing commas and comments.")
+            click.echo("  Fix tip: Run 'aihub doctor --fix' to automatically clean trailing commas and comments.")
             continue
 
         click.echo(f"  Configured Servers: {rep.server_count}")
@@ -1373,13 +1385,13 @@ def lint(client: str, custom_file: Optional[Path], fix: bool):
     elif total_errors == 0:
         click.echo(click.style(f"Result: {total_warns} warning(s) found. IDE will boot, but review tips above.\n", fg="yellow", bold=True))
     else:
-        click.echo(click.style(f"Result: {total_errors} critical error(s) found that will crash your IDE.\n", fg="red", bold=True))
+        click.echo(click.style(f"Result: {total_errors} critical error(s) found that will break your IDE.\n", fg="red", bold=True))
         if not fix:
-            click.echo("Run 'aihub lint --fix' to auto-repair JSON syntax where possible.\n")
+            click.echo("Run 'aihub doctor --fix' to auto-repair JSON syntax where possible.\n")
 
 
 @cli.command("validate")
-@click.option("--client", "-c", default="all", type=click.Choice(["all", "cursor", "claude", "windsurf", "zed"]), help="Target AI client to diagnose")
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target AI client to diagnose")
 @click.option("--file", "-f", "custom_file", type=click.Path(exists=True, path_type=Path), help="Path to a custom JSON configuration file to validate")
 @click.option("--fix", is_flag=True, default=False, help="Automatically clean trailing commas and strip broken comments")
 def validate(client: str, custom_file: Optional[Path], fix: bool):
@@ -1388,12 +1400,120 @@ def validate(client: str, custom_file: Optional[Path], fix: bool):
 
 
 @cli.command("doctor")
-@click.option("--client", "-c", default="all", type=click.Choice(["all", "cursor", "claude", "windsurf", "zed"]), help="Target AI client to diagnose")
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target AI client to diagnose")
 @click.option("--file", "-f", "custom_file", type=click.Path(exists=True, path_type=Path), help="Path to a custom JSON configuration file to validate")
 @click.option("--fix", is_flag=True, default=False, help="Automatically clean trailing commas and strip broken comments")
-def doctor(client: str, custom_file: Optional[Path], fix: bool):
-    """Run full system diagnostics on local AI client MCP configurations."""
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output secret-redacted JSON diagnostic report")
+@click.option("--markdown", "as_markdown", is_flag=True, default=False, help="Output shareable Markdown diagnostic report")
+@click.option("--export", "export_path", type=click.Path(path_type=Path), default=None, help="Write redacted diagnostic report to a file")
+def doctor(client: str, custom_file: Optional[Path], fix: bool, as_json: bool, as_markdown: bool, export_path: Optional[Path]):
+    """Run full diagnostics on local AI client MCP configurations (with secret redaction)."""
+    import json as _json
+
+    if as_json or as_markdown or export_path:
+        reports = lint_mcp_configs(target_client=client, custom_file=custom_file, auto_fix=fix)
+        summary = build_doctor_report(reports)
+        rendered = (
+            format_doctor_markdown(summary)
+            if (as_markdown or (export_path and export_path.suffix.lower() == ".md"))
+            else _json.dumps(summary, indent=2)
+        )
+        if export_path:
+            export_path.parent.mkdir(parents=True, exist_ok=True)
+            export_path.write_text(rendered, encoding="utf-8")
+            click.secho(f"[OK] Redacted doctor report exported to {export_path}", fg="green")
+        if as_json or as_markdown or not export_path:
+            click.echo(rendered)
+        return
+
     lint.callback(client=client, custom_file=custom_file, fix=fix)
+
+
+@cli.command("rollback")
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target AI client to restore")
+@click.option("--dry-run", is_flag=True, default=False, help="Preview which backup would be restored without editing files")
+def rollback(client: str, dry_run: bool):
+    """Restore the most recent timestamped backup for local AI client MCP configs."""
+    results = rollback_mcp_config(target_client=client, dry_run=dry_run)
+    click.echo(click.style("\nAIStoreHub MCP Config Rollback", bold=True))
+    click.echo(click.style("-" * 48, fg="bright_black"))
+    for label, path, backup_path, ok, msg in results:
+        if backup_path is None:
+            click.echo(f"  [SKIP] {label}: {msg} ({path})")
+        elif ok:
+            tag = "[DRY]" if dry_run else "[OK] "
+            click.secho(f"  {tag} {label}: {msg}", fg="green")
+        else:
+            click.secho(f"  [ERR] {label}: {msg}", fg="red")
+    click.echo("")
+
+
+@cli.group("team")
+def team_group():
+    """Export, pull, and sync secret-free approved MCP stacks across AI clients."""
+
+
+@team_group.command("export")
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Client configs to scan")
+@click.option("--name", "team_name", default="team-stack", help="Team name label in the lockfile")
+@click.option("--out", "out_path", default="aistorehub.lock.json", type=click.Path(path_type=Path), help="Output lockfile path")
+def team_export(client: str, team_name: str, out_path: Path):
+    """Export detected MCP servers into a secret-free aistorehub.lock.json."""
+    import json as _json
+
+    lockfile = export_team_lockfile(target_client=client, team_name=team_name)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(_json.dumps(lockfile, indent=2) + "\n", encoding="utf-8")
+    click.secho(
+        f"[OK] Exported {len(lockfile['servers'])} server(s) to {out_path} (secrets stripped).",
+        fg="green",
+    )
+
+
+@team_group.command("sync")
+@click.argument("lockfile_path", type=click.Path(exists=True, path_type=Path))
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target AI client(s)")
+@click.option("--dry-run", is_flag=True, default=False, help="Preview changes without modifying config files")
+def team_sync(lockfile_path: Path, client: str, dry_run: bool):
+    """Install approved MCP servers from an aistorehub.lock.json with timestamped backups."""
+    import json as _json
+
+    data = _json.loads(lockfile_path.read_text(encoding="utf-8"))
+    actions = apply_team_lockfile(data, target_client=client, dry_run=dry_run)
+    click.echo(click.style(f"\nAIStoreHub Team Sync ({lockfile_path})", bold=True))
+    click.echo(click.style("-" * 48, fg="bright_black"))
+    for act in actions:
+        status_tag = "[DRY]" if act["action"] == "would_install" else "[OK] " if act["action"] == "installed" else "[SKIP]"
+        color = "cyan" if act["action"] == "would_install" else "green" if act["action"] == "installed" else "yellow"
+        detail = ", ".join(act["clients"]) if act["clients"] else act["reason"]
+        click.secho(f"  {status_tag} {act['server']}: {detail}", fg=color)
+    click.echo("")
+
+
+@team_group.command("pull")
+@click.argument("slug")
+@click.option("--token", "team_token", envvar="AISTOREHUB_TEAM_TOKEN", required=True, help="Team read/owner token (or set AISTOREHUB_TEAM_TOKEN)")
+@click.option("--api-url", default=DEFAULT_API_URL, help="AIStoreHub API base URL")
+@click.option("--out", "out_path", default="aistorehub.lock.json", type=click.Path(path_type=Path), help="Where to save downloaded lockfile")
+@click.option("--apply", "do_apply", is_flag=True, default=False, help="Immediately sync approved servers into local AI clients")
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target client(s) when --apply is set")
+def team_pull(slug: str, team_token: str, api_url: str, out_path: Path, do_apply: bool, client: str):
+    """Download a team's approved lockfile from AIStoreHub and optionally sync it locally."""
+    import json as _json
+    import httpx
+
+    url = f"{api_url.rstrip('/')}/teams/{slug}/lockfile"
+    resp = httpx.get(url, headers={"X-Team-Token": team_token}, timeout=20.0)
+    if resp.status_code != 200:
+        raise click.ClickException(f"Failed to pull lockfile ({resp.status_code}): {resp.text[:200]}")
+    data = resp.json()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(_json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    click.secho(f"[OK] Pulled {len(data.get('servers', []))} server(s) to {out_path}", fg="green")
+    if do_apply:
+        actions = apply_team_lockfile(data, target_client=client, dry_run=False)
+        for act in actions:
+            click.echo(f"  - {act['server']}: {act['action']} ({', '.join(act['clients']) or act['reason']})")
 
 
 if __name__ == "__main__":
