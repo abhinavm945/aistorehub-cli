@@ -279,3 +279,64 @@ def test_interactive_target_selection_installs_only_chosen_clients(tmp_path, mon
         assert "Successful: 1" in res.output
         assert get_adapter("cursor").config_path().exists()
         assert not get_adapter("vscode").config_path().exists()
+
+
+def test_controlled_install_corrupt_status_and_repair_preserves_healthy_client_and_secrets(tmp_path, monkeypatch):
+    _home, work, _appdata = _setup_fake_env(tmp_path, monkeypatch)
+    (work / ".cursor").mkdir()
+    (work / ".vscode").mkdir()
+
+    cursor_cfg = get_adapter("cursor").config_path()
+    cursor_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "zcaceres/markdownify-mcp": {
+                        "command": "npx",
+                        "args": ["-y", "markdownify-mcp@2.0.0"],
+                        "env": {"MD_API_KEY": "sk-live-secret-keep-me"},
+                    }
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    vscode_cfg = get_adapter("vscode").config_path()
+    vscode_cfg.write_text(json.dumps({"inputs": [{"id": "k"}], "servers": {}}, indent=2), encoding="utf-8")
+
+    # 1. Install/update into both compatible clients
+    rep = install_across_clients(
+        "zcaceres/markdownify-mcp",
+        {"command": "npx", "args": ["-y", "markdownify-mcp@2.1.0"], "env": {"MD_API_KEY": "<SET_MD_API_KEY>"}},
+        all_clients=True,
+    )
+    assert rep.overall_status == "succeeded"
+    assert rep.succeeded_count == 2
+    cursor_snapshot = cursor_cfg.read_text(encoding="utf-8")
+
+    # 2. Corrupt VS Code JSON -> status reports 'error' for vscode, 'configured' for cursor
+    vscode_cfg.write_text('{"servers": {broken', encoding="utf-8")
+    runner = CliRunner()
+    res_err_stat = runner.invoke(cli, ["clients", "status", "--json"])
+    assert res_err_stat.exit_code == 0
+    assert "sk-live-secret-keep-me" not in res_err_stat.output
+    stat_map = {r["client_key"]: r for r in json.loads(res_err_stat.output)}
+    assert stat_map["cursor"]["status"] == "configured"
+    assert stat_map["vscode"]["status"] == "error"
+
+    # 3. Trailing-comma JSONC in VS Code -> repair --dry-run and repair --yes fix it with backup, leaving Cursor untouched
+    vscode_cfg.write_text(
+        '{\n  "inputs": [{"id": "k"}],\n  "servers": {\n    "zcaceres/markdownify-mcp": {"command": "npx", "args": ["-y", "markdownify-mcp@2.1.0"],},\n  },\n}\n',
+        encoding="utf-8",
+    )
+    res_dry = runner.invoke(cli, ["clients", "repair", "--dry-run"])
+    assert res_dry.exit_code == 0, res_dry.output
+    res_rep = runner.invoke(cli, ["clients", "repair", "--yes"])
+    assert res_rep.exit_code == 0, res_rep.output
+
+    repaired_vsc = json.loads(vscode_cfg.read_text(encoding="utf-8"))
+    assert "zcaceres/markdownify-mcp" in repaired_vsc["servers"]
+    assert len(list((work / ".vscode").glob("mcp.json.bak.*"))) >= 1
+    assert cursor_cfg.read_text(encoding="utf-8") == cursor_snapshot
+    assert json.loads(cursor_cfg.read_text(encoding="utf-8"))["mcpServers"]["zcaceres/markdownify-mcp"]["env"]["MD_API_KEY"] == "sk-live-secret-keep-me"

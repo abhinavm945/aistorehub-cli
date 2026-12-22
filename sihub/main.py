@@ -1910,14 +1910,14 @@ def clients_sync(lockfile_path: Path, team_slug: Optional[str], token_stdin: boo
 def clients_repair(client: str, dry_run: bool, yes: bool):
     """Diagnose local MCP configuration issues and apply approved repairs."""
     reports = lint_mcp_configs(target_client=client, auto_fix=False)
-    fixable = [r for r in reports if any(i.fixable for i in r.issues)]
+    fixable = [r for r in reports if not r.valid_json or r.issues]
     total_issues = sum(len(r.issues) for r in reports)
     click.echo(click.style("\nAIStoreHub Client Doctor & Repair", bold=True))
     click.echo(click.style("-" * 64, fg="bright_black"))
     for r in reports:
         for iss in r.issues:
-            click.echo(f"  [{iss.severity.upper()}] {r.client}: {iss.message}")
-    if total_issues == 0:
+            click.echo(f"  [{iss.severity.upper()}] {r.client_name}: {iss.message}")
+    if total_issues == 0 and all(r.valid_json for r in reports):
         click.secho("  No configuration issues detected.", fg="green")
         return
     if dry_run or not fixable:
@@ -1926,7 +1926,7 @@ def clients_repair(client: str, dry_run: bool, yes: bool):
         click.echo("Repair cancelled.")
         return
     repaired = lint_mcp_configs(target_client=client, auto_fix=True)
-    fixed_count = sum(1 for r in repaired if r.fixed_applied)
+    fixed_count = sum(1 for r in repaired if r.fixed)
     click.secho(f"[OK] Repaired {fixed_count} configuration file(s) with backups.", fg="green")
 
 
