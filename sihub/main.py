@@ -366,13 +366,15 @@ def list_cmd(target_client: str = "all"):
 @cli.command()
 @click.argument("target", required=False)
 @click.argument("sub_target", required=False)
-@click.option("--client", "target_client", default="all", type=click.Choice(["all", "claude", "cursor", "windsurf"]), help="Target AI client")
+@click.option("--client", "target_client", default="all", type=click.Choice(CLIENT_CHOICES), help="Target AI client")
+@click.option("--all-clients", "all_clients", is_flag=True, default=False, help="Install into every detected compatible client")
 @click.option("--remove", "-r", is_flag=True, default=False, help="Remove the specified MCP server from client configuration")
 @click.option("--no-telemetry", is_flag=True, default=False, help="Disable anonymous usage telemetry for this command")
 def mcp(
     target: Optional[str] = None,
     sub_target: Optional[str] = None,
     target_client: str = "all",
+    all_clients: bool = False,
     remove: bool = False,
     no_telemetry: bool = False,
 ):
@@ -461,30 +463,56 @@ def mcp(
     click.echo("Local configuration files will be safely updated (timestamped *.bak backups created; existing env secrets preserved).")
 
     import platform as _plat
+    from sihub.mcp import install_across_clients
+
     os_name = _plat.system().lower() or "unknown"
-    results = inject_mcp_config(server_key, server_config, target_client=target_client)
     sys_id = sys_data.get("id") if sys_data else None
-    if not results:
-        click.secho("No supported AI clients detected on your machine.", fg="yellow")
+
+    if all_clients:
+        report = install_across_clients(server_key, server_config, all_clients=True)
+        if not report.outcomes:
+            click.secho("No supported AI clients detected on your machine.", fg="yellow")
+            if sys_id:
+                api.log_event("install_failed", system_id=sys_id, entity_type=f"all-clients:{os_name}")
+            return
+        click.echo("\nInstallation complete\n")
+        for out in report.outcomes:
+            if out.status == "succeeded":
+                click.secho(f"  {out.display_name:<16} SUCCESS", fg="green", bold=True)
+            else:
+                click.secho(f"  {out.display_name:<16} FAILED - {out.message}", fg="red")
+            if sys_id:
+                api.log_event(
+                    "install_success" if out.status == "succeeded" else "install_failed",
+                    system_id=sys_id,
+                    entity_type=f"{out.client_key}:{os_name}",
+                )
+        click.echo(f"\nSuccessful: {report.succeeded_count}")
+        click.echo(f"Failed:     {report.failed_count}")
+        results = [(o.display_name, o.config_path, o.status == "succeeded") for o in report.outcomes]
+    else:
+        results = inject_mcp_config(server_key, server_config, target_client=target_client)
+        if not results:
+            click.secho("No supported AI clients detected on your machine.", fg="yellow")
+            if sys_id:
+                api.log_event("install_failed", system_id=sys_id, entity_type=f"{target_client or 'auto'}:{os_name}")
+            return
+
+        click.echo("")
         if sys_id:
-            api.log_event("install_failed", system_id=sys_id, entity_type=f"{target_client or 'auto'}:{os_name}")
-        return
+            for c_name, _, ok in results:
+                api.log_event(
+                    "install_success" if ok else "install_failed",
+                    system_id=sys_id,
+                    entity_type=f"{c_name}:{os_name}",
+                )
 
-    click.echo("")
-    if sys_id:
-        for c_name, _, ok in results:
-            api.log_event(
-                "install_success" if ok else "install_failed",
-                system_id=sys_id,
-                entity_type=f"{c_name}:{os_name}",
-            )
-
-    for client_name, path, ok in results:
-        if ok:
-            click.secho(f"✓ Configured for {client_name}", fg="green", bold=True)
-            click.echo(f"  Location: {path}")
-        else:
-            click.secho(f"✗ Failed to configure {client_name} at {path}", fg="red")
+        for client_name, path, ok in results:
+            if ok:
+                click.secho(f"✓ Configured for {client_name}", fg="green", bold=True)
+                click.echo(f"  Location: {path}")
+            else:
+                click.secho(f"✗ Failed to configure {client_name} at {path}", fg="red")
 
     # Report any environment variables that still require user-provided values
     missing_env_keys: List[str] = []
@@ -1607,6 +1635,133 @@ def team_pull(
         actions = apply_team_lockfile(data, target_client=client, dry_run=False)
         for act in actions:
             click.echo(f"  - {act['server']}: {act['action']} ({', '.join(act['clients']) or act['reason']})")
+
+
+@cli.group("clients", invoke_without_command=True)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output detected clients as JSON")
+@click.pass_context
+def clients_group(ctx: click.Context, as_json: bool):
+    """Detect and manage AI client MCP configurations across Cursor, Claude, Windsurf, VS Code, Claude Code, and Zed."""
+    if ctx.invoked_subcommand is not None:
+        return
+    import json as _json
+    from sihub.adapters import detect_all_clients
+
+    detections = detect_all_clients()
+    if as_json:
+        payload = [
+            {
+                "client_key": d.client_key,
+                "display_name": d.display_name,
+                "installed": d.installed,
+                "config_exists": d.config_exists,
+                "config_path": str(d.config_path),
+                "supported_transports": list(d.supported_transports),
+                "status": d.status,
+                "configured_servers": d.configured_servers,
+                "reason": d.reason,
+            }
+            for d in detections
+        ]
+        click.echo(_json.dumps(payload, indent=2))
+        return
+
+    click.echo(click.style("\nAIStoreHub Universal Client Manager", bold=True))
+    click.echo(click.style("-" * 64, fg="bright_black"))
+    for d in detections:
+        state_lbl = d.status.upper()
+        color = "green" if d.installed else "bright_black"
+        transports = ", ".join(d.supported_transports)
+        click.secho(f"  {d.display_name:<16} [{state_lbl}]  transports: {transports}", fg=color)
+        click.echo(f"    Path: {d.config_path} ({d.reason})")
+    click.echo("")
+
+
+@clients_group.command("status")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output secret-redacted client status JSON")
+def clients_status(as_json: bool):
+    """Show explicit detection, configuration, and env-key status for each client."""
+    import json as _json
+    from sihub.mcp import collect_clients_status
+
+    rows = collect_clients_status()
+    if as_json:
+        click.echo(_json.dumps(rows, indent=2))
+        return
+
+    click.echo(click.style("\nAIStoreHub Client Configuration Status", bold=True))
+    click.echo(click.style("-" * 64, fg="bright_black"))
+    for r in rows:
+        color = "green" if r["installed"] else "bright_black"
+        click.secho(f"  {r['display_name']:<16} {r['status']}", fg=color, bold=True)
+        for srv in r["servers"]:
+            missing = f" (missing env: {', '.join(srv['missing_env_keys'])})" if srv.get("missing_env_keys") else ""
+            click.echo(f"    - {srv['name']} [{srv['transport']}] -> {srv['status']}{missing}")
+    click.echo("")
+
+
+@clients_group.command("sync")
+@click.option("--lockfile", "lockfile_path", default="aistorehub.lock.json", type=click.Path(path_type=Path), help="Path to approved lockfile")
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target client (or all detected)")
+@click.option("--dry-run", is_flag=True, default=False, help="Preview desired vs observed reconciliation plan")
+@click.option("--yes", "-y", is_flag=True, default=False, help="Apply reconciliation without prompt")
+def clients_sync(lockfile_path: Path, client: str, dry_run: bool, yes: bool):
+    """Reconcile local client configurations against approved desired state."""
+    import json as _json
+    from sihub.adapters import get_adapter
+    from sihub.mcp import reconcile_desired_vs_observed
+
+    if not lockfile_path.exists():
+        raise click.ClickException(f"Lockfile not found: {lockfile_path}")
+    data = _json.loads(lockfile_path.read_text(encoding="utf-8"))
+    targets = None if client == "all" else [client]
+    plan = reconcile_desired_vs_observed(data, target_clients=targets)
+
+    click.echo(click.style("\nDesired vs Observed Reconciliation Plan", bold=True))
+    click.echo(click.style("-" * 64, fg="bright_black"))
+    pending = [p for p in plan if p["action"] in ("add", "update")]
+    for item in plan:
+        click.echo(f"  [{item['action'].upper():<8}] {item['server']} -> {item['client_key']} ({item['reason']})")
+
+    if dry_run or not pending:
+        return
+    if not yes and not click.confirm(f"\nApply {len(pending)} change(s) with timestamped backups?", default=False):
+        click.echo("Sync cancelled.")
+        return
+
+    for item in pending:
+        res = get_adapter(item["client_key"]).write_config(item["server"], item["config"], preserve_existing_env=True)
+        if res.success:
+            click.secho(f"  [OK] {item['server']} -> {res.display_name}", fg="green")
+        else:
+            click.secho(f"  [ERR] {item['server']} -> {res.display_name}: {res.error}", fg="red")
+
+
+@clients_group.command("repair")
+@click.option("--client", "-c", default="all", type=click.Choice(CLIENT_CHOICES), help="Target client to diagnose and repair")
+@click.option("--dry-run", is_flag=True, default=False, help="Show findings without modifying files")
+@click.option("--yes", "-y", is_flag=True, default=False, help="Approve applying automated repairs")
+def clients_repair(client: str, dry_run: bool, yes: bool):
+    """Diagnose local MCP configuration issues and apply approved repairs."""
+    reports = lint_mcp_configs(target_client=client, auto_fix=False)
+    fixable = [r for r in reports if any(i.fixable for i in r.issues)]
+    total_issues = sum(len(r.issues) for r in reports)
+    click.echo(click.style("\nAIStoreHub Client Doctor & Repair", bold=True))
+    click.echo(click.style("-" * 64, fg="bright_black"))
+    for r in reports:
+        for iss in r.issues:
+            click.echo(f"  [{iss.severity.upper()}] {r.client}: {iss.message}")
+    if total_issues == 0:
+        click.secho("  No configuration issues detected.", fg="green")
+        return
+    if dry_run or not fixable:
+        return
+    if not yes and not click.confirm("\nApply safe repairs with timestamped backups?", default=False):
+        click.echo("Repair cancelled.")
+        return
+    repaired = lint_mcp_configs(target_client=client, auto_fix=True)
+    fixed_count = sum(1 for r in repaired if r.fixed_applied)
+    click.secho(f"[OK] Repaired {fixed_count} configuration file(s) with backups.", fg="green")
 
 
 if __name__ == "__main__":

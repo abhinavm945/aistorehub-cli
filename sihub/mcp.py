@@ -899,3 +899,228 @@ def apply_team_lockfile(
         )
 
     return actions
+
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 P0: Universal Client Manager & Desired-vs-Observed Reconciliation
+# ---------------------------------------------------------------------------
+
+def install_across_clients(
+    server_name: str,
+    server_config: Dict[str, Any],
+    target_clients: Optional[List[str]] = None,
+    all_clients: bool = False,
+    preserve_existing_env: bool = True,
+) -> "UniversalInstallReport":
+    """
+    Install an MCP server across selected or all detected compatible clients.
+    Reports per-client outcomes independently without rolling back successful clients.
+    """
+    import uuid
+    from sihub.adapters import (
+        OperationClientOutcome,
+        UniversalInstallReport,
+        detect_all_clients,
+        detect_transport,
+        get_adapter,
+    )
+
+    op_id = str(uuid.uuid4())
+    tr = detect_transport(server_config)
+    outcomes: List[OperationClientOutcome] = []
+
+    if all_clients:
+        detections = detect_all_clients()
+        selected = [get_adapter(d.client_key) for d in detections if d.installed]
+    elif target_clients:
+        selected = [get_adapter(k) for k in target_clients]
+    else:
+        detections = detect_all_clients()
+        selected = [get_adapter(d.client_key) for d in detections if d.installed]
+
+    for adapter in selected:
+        res = adapter.write_config(
+            server_name=server_name,
+            server_config=server_config,
+            preserve_existing_env=preserve_existing_env,
+        )
+        if res.success:
+            outcomes.append(
+                OperationClientOutcome(
+                    client_key=adapter.client_key,
+                    display_name=adapter.display_name,
+                    config_path=res.config_path,
+                    status="succeeded",
+                    verified=res.verified,
+                    backup_path=res.backup_path,
+                    message="Configured and verified",
+                )
+            )
+        else:
+            outcomes.append(
+                OperationClientOutcome(
+                    client_key=adapter.client_key,
+                    display_name=adapter.display_name,
+                    config_path=res.config_path,
+                    status="failed",
+                    verified=False,
+                    backup_path=res.backup_path,
+                    message=res.error or "Configuration write error",
+                )
+            )
+
+    succ = sum(1 for o in outcomes if o.status == "succeeded")
+    fail = sum(1 for o in outcomes if o.status == "failed")
+    if succ > 0 and fail == 0:
+        overall = "succeeded"
+    elif succ > 0 and fail > 0:
+        overall = "partial_failure"
+    else:
+        overall = "failed"
+
+    return UniversalInstallReport(
+        operation_id=op_id,
+        server_name=server_name,
+        transport=tr,
+        overall_status=overall,
+        outcomes=outcomes,
+    )
+
+
+def collect_clients_status() -> List[Dict[str, Any]]:
+    """
+    Collect explicit detection and configuration status across all 6 AI clients.
+    Never labels a server healthy merely because its config file exists;
+    config-only state is reported as 'configured'.
+    """
+    from sihub.adapters import ClientStatus, detect_transport, get_all_adapters, redact_secrets
+
+    rows: List[Dict[str, Any]] = []
+    for adapter in get_all_adapters():
+        det = adapter.detect()
+        servers_out: List[Dict[str, Any]] = []
+        if det.installed and det.config_exists and det.status != ClientStatus.ERROR:
+            try:
+                data = adapter.read_config(det.config_path)
+                s_key = adapter.servers_key(data)
+                raw_servers = data.get(s_key)
+                if isinstance(raw_servers, dict):
+                    for srv_name, srv_cfg in raw_servers.items():
+                        if not isinstance(srv_cfg, dict):
+                            servers_out.append({"name": str(srv_name), "status": ClientStatus.ERROR, "issue": "Invalid entry"})
+                            continue
+                        tr = detect_transport(srv_cfg)
+                        env_dict = srv_cfg.get("env") if isinstance(srv_cfg.get("env"), dict) else {}
+                        missing_env = [
+                            str(k)
+                            for k, v in env_dict.items()
+                            if isinstance(v, str) and (not v.strip() or v.startswith("<") or "SET_" in v.upper() or "YOUR_" in v.upper())
+                        ]
+                        srv_status = ClientStatus.DEGRADED if missing_env else ClientStatus.CONFIGURED
+                        servers_out.append(
+                            {
+                                "name": str(srv_name),
+                                "transport": tr,
+                                "status": srv_status,
+                                "env_keys": [str(k) for k in env_dict.keys()],
+                                "missing_env_keys": missing_env,
+                            }
+                        )
+            except Exception as exc:
+                det.status = ClientStatus.ERROR
+                det.reason = redact_secrets(str(exc))
+
+        rows.append(
+            {
+                "client_key": det.client_key,
+                "display_name": det.display_name,
+                "installed": det.installed,
+                "config_exists": det.config_exists,
+                "config_path": str(det.config_path),
+                "supported_transports": list(det.supported_transports),
+                "status": det.status,
+                "reason": det.reason,
+                "servers": servers_out,
+            }
+        )
+    return rows
+
+
+def reconcile_desired_vs_observed(
+    lockfile_data: Dict[str, Any],
+    target_clients: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Compare desired approved lockfile servers against observed local client configs.
+    Returns idempotent reconciliation plan items ('add', 'update', 'in_sync', 'skip').
+    """
+    from sihub.adapters import detect_all_clients, get_adapter
+
+    desired_servers = lockfile_data.get("servers", [])
+    if not isinstance(desired_servers, list):
+        raise ValueError("Lockfile 'servers' field must be a list.")
+
+    if target_clients:
+        adapters = [get_adapter(k) for k in target_clients]
+    else:
+        adapters = [get_adapter(d.client_key) for d in detect_all_clients() if d.installed]
+
+    plan: List[Dict[str, Any]] = []
+    for item in desired_servers:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        status = str(item.get("status") or "approved").lower()
+        if not name:
+            continue
+        if status != "approved":
+            plan.append({"server": name, "client_key": "*", "action": "skip", "reason": f"status={status}"})
+            continue
+
+        cfg: Dict[str, Any] = {}
+        if item.get("command"):
+            cfg["command"] = item["command"]
+            cfg["args"] = item.get("args", []) if isinstance(item.get("args"), list) else []
+        elif item.get("url"):
+            cfg["url"] = item["url"]
+            if item.get("transport"):
+                cfg["transport"] = item["transport"]
+        else:
+            plan.append({"server": name, "client_key": "*", "action": "skip", "reason": "missing command/url"})
+            continue
+
+        env_keys = item.get("env_keys") or []
+        if isinstance(env_keys, list) and env_keys:
+            cfg["env"] = {str(k): f"<SET_{str(k).upper()}>" for k in env_keys}
+
+        for adapter in adapters:
+            ok_tr, tr_err = adapter.validate_transport(cfg)
+            if not ok_tr:
+                plan.append({"server": name, "client_key": adapter.client_key, "action": "skip", "reason": tr_err or "unsupported transport"})
+                continue
+
+            observed_cfg = None
+            if adapter.config_path().exists():
+                try:
+                    data = adapter.read_config()
+                    s_key = adapter.servers_key(data)
+                    srvs = data.get(s_key)
+                    if isinstance(srvs, dict):
+                        observed_cfg = srvs.get(name)
+                except Exception:
+                    observed_cfg = None
+
+            if observed_cfg is None:
+                plan.append({"server": name, "client_key": adapter.client_key, "action": "add", "config": cfg, "reason": "missing from client"})
+            else:
+                same_cmd = observed_cfg.get("command") == cfg.get("command") and observed_cfg.get("args") == cfg.get("args")
+                same_url = observed_cfg.get("url") == cfg.get("url")
+                obs_env = observed_cfg.get("env") if isinstance(observed_cfg.get("env"), dict) else {}
+                missing_keys = [k for k in (cfg.get("env") or {}).keys() if k not in obs_env]
+                if same_cmd and same_url and not missing_keys:
+                    plan.append({"server": name, "client_key": adapter.client_key, "action": "in_sync", "reason": "matches desired state"})
+                else:
+                    plan.append({"server": name, "client_key": adapter.client_key, "action": "update", "config": cfg, "reason": "drift detected"})
+
+    return plan
