@@ -219,7 +219,7 @@ def test_cli_clients_and_mcp_install_all_clients_never_execute_servers(tmp_path,
     mock_api.get_system.return_value = sys_payload
     mock_api.get_mcp_server_manifest.return_value = None
     mock_api.get_diagnostic_findings.return_value = {
-        "findings": [{"reported_by_client": "cursor", "diagnosis_summary": "Prior missing MD_ALLOWED_PATHS noticed"}]
+        "findings": [{"reported_by_client": "cursor", "observed_version": "2.1.0", "event_type": "connection_failure", "diagnosis_summary": "Prior missing MD_ALLOWED_PATHS noticed"}]
     }
 
     runner = CliRunner()
@@ -274,7 +274,7 @@ def test_interactive_target_selection_installs_only_chosen_clients(tmp_path, mon
     mock_api.get_system.return_value = sys_payload
     mock_api.get_mcp_server_manifest.return_value = None
     mock_api.get_diagnostic_findings.return_value = {
-        "findings": [{"reported_by_client": "cursor", "diagnosis_summary": "Prior missing MD_ALLOWED_PATHS noticed"}]
+        "findings": [{"reported_by_client": "cursor", "observed_version": "2.1.0", "event_type": "connection_failure", "diagnosis_summary": "Prior missing MD_ALLOWED_PATHS noticed"}]
     }
 
     runner = CliRunner()
@@ -346,3 +346,71 @@ def test_controlled_install_corrupt_status_and_repair_preserves_healthy_client_a
     assert len(list((work / ".vscode").glob("mcp.json.bak.*"))) >= 1
     assert cursor_cfg.read_text(encoding="utf-8") == cursor_snapshot
     assert json.loads(cursor_cfg.read_text(encoding="utf-8"))["mcpServers"]["zcaceres/markdownify-mcp"]["env"]["MD_API_KEY"] == "sk-live-secret-keep-me"
+
+
+def test_install_fails_open_when_diagnostics_api_unavailable_and_filters_stale_findings(tmp_path, monkeypatch):
+    _home, work, _appdata = _setup_fake_env(tmp_path, monkeypatch)
+    (work / ".cursor").mkdir()
+    monkeypatch.setenv("AISTOREHUB_DEVICE_ID", "dev-uuid-123")
+    monkeypatch.setenv("AISTOREHUB_DEVICE_TOKEN", "ash_dev_tok_xyz")
+
+    sys_payload = {
+        "id": "sys-md-3",
+        "slug": "markdownify-mcp",
+        "owner_username": "community",
+        "manifest_data": {"upstream_repo": "zcaceres/markdownify-mcp"},
+        "current_version": {
+            "version": "2.1.0",
+            "component_config": {"mcp": {"command": "npx", "args": ["-y", "markdownify-mcp@2.1.0"]}},
+        },
+    }
+    mock_api = MagicMock()
+    mock_api.get_system.return_value = sys_payload
+    mock_api.get_mcp_server_manifest.return_value = None
+    mock_api.get_diagnostic_findings.side_effect = RuntimeError("Diagnostics service timeout")
+
+    runner = CliRunner()
+    with patch("sihub.main.APIClient", return_value=mock_api):
+        res = runner.invoke(cli, ["mcp", "install", "zcaceres/markdownify-mcp", "--all-clients"])
+        assert res.exit_code == 0, res.output
+        assert "Could not retrieve prior cross-client findings; continuing installation." in res.output
+        assert "Successful: 1" in res.output
+
+    # Stale version (1.0.0) & repair_applied findings are filtered out on 2.1.0 install
+    mock_api.get_diagnostic_findings.side_effect = None
+    mock_api.get_diagnostic_findings.return_value = {
+        "findings": [
+            {"reported_by_client": "cursor", "observed_version": "1.0.0", "event_type": "connection_failure", "diagnosis_summary": "OLD_1_0_0_WARN"},
+            {"reported_by_client": "cursor", "observed_version": "2.1.0", "event_type": "repair_applied", "diagnosis_summary": "REPAIR_INFO"},
+            {"reported_by_client": "cursor", "observed_version": "2.1.0", "event_type": "connection_failure", "diagnosis_summary": "CURRENT_2_1_0_WARN"},
+        ]
+    }
+    with patch("sihub.main.APIClient", return_value=mock_api):
+        res2 = runner.invoke(cli, ["mcp", "install", "zcaceres/markdownify-mcp", "--all-clients"])
+        assert res2.exit_code == 0
+        assert "CURRENT_2_1_0_WARN" in res2.output
+        assert "OLD_1_0_0_WARN" not in res2.output
+        assert "REPAIR_INFO" not in res2.output
+
+
+def test_repair_emits_diagnostic_only_when_fixed_and_without_secrets(tmp_path, monkeypatch):
+    _home, work, _appdata = _setup_fake_env(tmp_path, monkeypatch)
+    (work / ".cursor").mkdir()
+    (work / ".vscode").mkdir()
+    get_adapter("cursor").config_path().write_text(
+        json.dumps({"mcpServers": {"s": {"command": "npx", "args": ["-y", "p@1"], "env": {"K": "sk-secret-value-123"}}}}),
+        encoding="utf-8",
+    )
+    get_adapter("vscode").config_path().write_text('{"servers": {"s": {"command": "npx",},},}', encoding="utf-8")
+    monkeypatch.setenv("AISTOREHUB_DEVICE_ID", "dev-uuid-123")
+    monkeypatch.setenv("AISTOREHUB_DEVICE_TOKEN", "ash_dev_tok_xyz")
+
+    mock_api = MagicMock()
+    runner = CliRunner()
+    with patch("sihub.main.APIClient", return_value=mock_api):
+        res = runner.invoke(cli, ["clients", "repair", "--yes"])
+        assert res.exit_code == 0, res.output
+        assert mock_api.report_diagnostic.call_count == 1
+        sent_payload = mock_api.report_diagnostic.call_args[0][2]
+        assert sent_payload["event_type"] == "repair_applied"
+        assert "sk-secret-value-123" not in json.dumps(sent_payload)

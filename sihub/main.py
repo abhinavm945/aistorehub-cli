@@ -461,27 +461,6 @@ def mcp(
             click.echo(f"Inspect upstream documentation at {gh_url} for manual MCP configuration.")
         sys.exit(1)
 
-    click.secho(f"Safety Notice: Configuring MCP server '{server_key}' for your local AI client (without executing the server).", fg="cyan")
-    click.echo("Local configuration files will be safely updated (timestamped *.bak backups created; existing env secrets preserved).")
-
-    # Pre-flight cross-client diagnostic warning when device is registered
-    from sihub.config import get_device_credentials
-    _preflight_dev = get_device_credentials()
-    if _preflight_dev:
-        try:
-            _findings_res = api.get_diagnostic_findings(
-                _preflight_dev["device_id"],
-                _preflight_dev["device_token"],
-                server_name=server_key,
-            )
-            for _f in (_findings_res.get("findings") or [])[:2]:
-                click.secho(
-                    f"Cross-Client Notice [{_f.get('reported_by_client', 'client')}]: {_f.get('diagnosis_summary', '')}",
-                    fg="yellow",
-                )
-        except Exception:
-            pass
-
     import platform as _plat
     from sihub.adapters import detect_all_clients, detect_transport, get_adapter
     from sihub.config import get_device_credentials
@@ -491,6 +470,35 @@ def mcp(
     sys_id = sys_data.get("id") if sys_data else None
     curr_ver = sys_data.get("current_version") if isinstance(sys_data, dict) else {}
     ver_label = (curr_ver.get("version") if isinstance(curr_ver, dict) else None) or "unknown"
+
+    click.secho(f"Safety Notice: Configuring MCP server '{server_key}' for your local AI client (without executing the server).", fg="cyan")
+    click.echo("Local configuration files will be safely updated (timestamped *.bak backups created; existing env secrets preserved).")
+
+    # Pre-flight cross-client diagnostic warning when device is registered (fail-open)
+    _preflight_dev = get_device_credentials()
+    if _preflight_dev:
+        try:
+            _findings_res = api.get_diagnostic_findings(
+                _preflight_dev["device_id"],
+                _preflight_dev["device_token"],
+                server_name=server_key,
+            )
+            _relevant = [
+                _f for _f in (_findings_res.get("findings") or [])
+                if _f.get("event_type") in ("connection_failure", "config_error")
+                and (
+                    not _f.get("observed_version")
+                    or ver_label == "unknown"
+                    or str(_f.get("observed_version")) == str(ver_label)
+                )
+            ]
+            for _f in _relevant[:2]:
+                click.secho(
+                    f"Cross-Client Notice [{_f.get('reported_by_client', 'client')}]: {_f.get('diagnosis_summary', '')}",
+                    fg="yellow",
+                )
+        except Exception:
+            click.secho("Note: Could not retrieve prior cross-client findings; continuing installation.", fg="bright_black")
 
     selected_clients: Optional[List[str]] = None
     if not all_clients and target_client is None:
