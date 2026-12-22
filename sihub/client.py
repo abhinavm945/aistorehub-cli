@@ -101,31 +101,61 @@ class APIClient:
             if resp.status_code == 429:
                 resp.raise_for_status()
 
-            # 4. Resolve via search catalog
-            search_resp = client.get(
-                f"{self.base_url}/search",
-                params={"q": system_slug, "page_size": 10, "limit": 10},
-                headers=self._headers(),
-            )
-            if search_resp.status_code == 200:
-                items = search_resp.json().get("items", [])
-                for it in items:
-                    if (
-                        it.get("slug") == system_slug
-                        or it.get("name", "").lower() == system_slug.lower()
-                    ):
-                        o = (it.get("owner_username") or owner_clean).lstrip("@")
-                        r = it.get("repository_slug") or "catalog"
-                        s = it.get("slug") or system_slug
-                        detail_resp = client.get(
-                            f"{self.base_url}/systems/{o}/{r}/{s}",
-                            headers=self._headers(),
-                        )
-                        if detail_resp.status_code == 200:
-                            return detail_resp.json()
-                        return it
-            elif search_resp.status_code == 429:
-                search_resp.raise_for_status()
+            # 4. Resolve via search catalog (prefer exact upstream owner/repo match FIRST!)
+            canonical_target = f"{owner_clean}/{system_slug}".lower()
+            repo_search_query = f"{owner_clean}/{system_slug}" if owner_clean.lower() != "community" else system_slug
+            candidates: List[Dict[str, Any]] = []
+            for q_str in (system_slug, repo_search_query):
+                search_resp = client.get(
+                    f"{self.base_url}/search",
+                    params={"q": q_str, "page_size": 25, "limit": 25},
+                    headers=self._headers(),
+                )
+                if search_resp.status_code == 200:
+                    candidates.extend(search_resp.json().get("items", []))
+                elif search_resp.status_code == 429:
+                    search_resp.raise_for_status()
+
+            def _matches_upstream(it: Dict[str, Any]) -> bool:
+                gh_url = str(it.get("github_repo_url") or "").strip().rstrip("/").lower()
+                if gh_url.endswith(".git"):
+                    gh_url = gh_url[:-4]
+                if f"github.com/{canonical_target}" == gh_url or gh_url.endswith(f"github.com/{canonical_target}"):
+                    return True
+                md = it.get("manifest_data") or {}
+                up = str(md.get("upstream_repo") or "").strip().lower()
+                return up == canonical_target
+
+            picked = None
+            # Priority 1: Exact upstream owner/repo match (prevents fork/duplicate collision!)
+            for it in candidates:
+                if _matches_upstream(it):
+                    picked = it
+                    break
+            # Priority 2: Legacy @community/slug silent alias fallback (prefer canonical over fork)
+            if picked is None and owner_clean.lower() == "community":
+                for it in candidates:
+                    md = it.get("manifest_data") or {}
+                    if it.get("slug") == system_slug and not md.get("is_fork"):
+                        picked = it
+                        break
+            if picked is None:
+                for it in candidates:
+                    if it.get("slug") == system_slug or it.get("name", "").lower() == system_slug.lower():
+                        picked = it
+                        break
+
+            if picked is not None:
+                o = (picked.get("owner_username") or owner_clean).lstrip("@")
+                r = picked.get("repository_slug") or "catalog"
+                s = picked.get("slug") or system_slug
+                detail_resp = client.get(
+                    f"{self.base_url}/systems/{o}/{r}/{s}",
+                    headers=self._headers(),
+                )
+                if detail_resp.status_code == 200:
+                    return detail_resp.json()
+                return picked
 
             if last_resp is not None:
                 last_resp.raise_for_status()
