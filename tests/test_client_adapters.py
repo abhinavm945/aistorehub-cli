@@ -228,13 +228,54 @@ def test_cli_clients_and_mcp_install_all_clients_never_execute_servers(tmp_path,
         parsed = json.loads(res_clients.output)
         assert len(parsed) == 6
 
+        # Simulate registered device credentials to verify zero-secret operation reporting
+        monkeypatch.setenv("AISTOREHUB_DEVICE_ID", "dev-uuid-123")
+        monkeypatch.setenv("AISTOREHUB_DEVICE_TOKEN", "ash_dev_tok_xyz")
+
         res_install = runner.invoke(cli, ["mcp", "install", "zcaceres/markdownify-mcp", "--all-clients"])
         assert res_install.exit_code == 0, res_install.output
-        assert "Installation complete" in res_install.output
+        assert "AIStoreHub Universal Installer" in res_install.output
         assert "Successful: 3" in res_install.output
         assert "Failed:     0" in res_install.output
+        assert "No MCP servers were executed." in res_install.output
+
+        # Verify device registry was updated without secrets
+        assert mock_api.upload_device_status.called
+        assert mock_api.record_client_operation.called
+        op_call_payload = mock_api.record_client_operation.call_args[0][2]
+        assert op_call_payload["operation_type"] == "install"
+        assert op_call_payload["overall_status"] == "succeeded"
 
         res_status = runner.invoke(cli, ["clients", "status"])
         assert res_status.exit_code == 0, res_status.output
         assert "zcaceres/markdownify-mcp" in res_status.output
         assert "MD_ALLOWED_PATHS" in res_status.output
+
+
+def test_interactive_target_selection_installs_only_chosen_clients(tmp_path, monkeypatch):
+    _home, work, _appdata = _setup_fake_env(tmp_path, monkeypatch)
+    (work / ".cursor").mkdir()
+    (work / ".vscode").mkdir()
+
+    sys_payload = {
+        "id": "sys-md-2",
+        "slug": "markdownify-mcp",
+        "owner_username": "community",
+        "manifest_data": {"upstream_repo": "zcaceres/markdownify-mcp"},
+        "current_version": {
+            "version": "2.1.0",
+            "component_config": {"mcp": {"command": "npx", "args": ["-y", "markdownify-mcp@2.1.0"]}},
+        },
+    }
+    mock_api = MagicMock()
+    mock_api.get_system.return_value = sys_payload
+    mock_api.get_mcp_server_manifest.return_value = None
+
+    runner = CliRunner()
+    with patch("sihub.main.APIClient", return_value=mock_api):
+        # Select only client [1] (Cursor), skipping [2] (VS Code)
+        res = runner.invoke(cli, ["mcp", "install", "zcaceres/markdownify-mcp", "--interactive"], input="1\n")
+        assert res.exit_code == 0, res.output
+        assert "Successful: 1" in res.output
+        assert get_adapter("cursor").config_path().exists()
+        assert not get_adapter("vscode").config_path().exists()

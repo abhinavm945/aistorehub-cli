@@ -366,15 +366,17 @@ def list_cmd(target_client: str = "all"):
 @cli.command()
 @click.argument("target", required=False)
 @click.argument("sub_target", required=False)
-@click.option("--client", "target_client", default="all", type=click.Choice(CLIENT_CHOICES), help="Target AI client")
+@click.option("--client", "target_client", default=None, type=click.Choice(CLIENT_CHOICES), help="Target AI client")
 @click.option("--all-clients", "all_clients", is_flag=True, default=False, help="Install into every detected compatible client")
+@click.option("--interactive", "-i", is_flag=True, default=False, help="Interactively select target clients from detected compatible clients")
 @click.option("--remove", "-r", is_flag=True, default=False, help="Remove the specified MCP server from client configuration")
 @click.option("--no-telemetry", is_flag=True, default=False, help="Disable anonymous usage telemetry for this command")
 def mcp(
     target: Optional[str] = None,
     sub_target: Optional[str] = None,
-    target_client: str = "all",
+    target_client: Optional[str] = None,
     all_clients: bool = False,
+    interactive: bool = False,
     remove: bool = False,
     no_telemetry: bool = False,
 ):
@@ -390,7 +392,7 @@ def mcp(
 
     # Handle sub-command style: aihub mcp list / aihub mcp ls
     if not target or target in ("list", "ls"):
-        _display_mcp_list(target_client=target_client)
+        _display_mcp_list(target_client=target_client or "all")
         return
 
     # Handle removal: aihub mcp remove <name> / aihub mcp uninstall <name> / aihub mcp <name> --remove
@@ -419,7 +421,7 @@ def mcp(
 
     if is_removal:
         click.echo(f"Removing MCP server '{system_slug}' from detected clients...")
-        results = remove_mcp_config(system_slug, target_client=target_client)
+        results = remove_mcp_config(system_slug, target_client=target_client or "all")
         if not results:
             click.secho(f"No configured server matching '{system_slug}' found in client configs.", fg="yellow")
             return
@@ -463,19 +465,62 @@ def mcp(
     click.echo("Local configuration files will be safely updated (timestamped *.bak backups created; existing env secrets preserved).")
 
     import platform as _plat
+    from sihub.adapters import detect_all_clients, detect_transport, get_adapter
+    from sihub.config import get_device_credentials
     from sihub.mcp import install_across_clients
 
     os_name = _plat.system().lower() or "unknown"
     sys_id = sys_data.get("id") if sys_data else None
+    curr_ver = sys_data.get("current_version") if isinstance(sys_data, dict) else {}
+    ver_label = (curr_ver.get("version") if isinstance(curr_ver, dict) else None) or "unknown"
 
-    if all_clients:
-        report = install_across_clients(server_key, server_config, all_clients=True)
+    selected_clients: Optional[List[str]] = None
+    if not all_clients and target_client is None:
+        if interactive or sys.stdin.isatty():
+            detected = [d for d in detect_all_clients() if d.installed]
+            compatible = [
+                d for d in detected
+                if get_adapter(d.client_key).validate_transport(server_config)[0]
+            ]
+            if compatible:
+                click.echo("\nDetected compatible AI clients:")
+                for idx, d in enumerate(compatible, start=1):
+                    click.echo(f"  [{idx}] {d.display_name} ({d.config_path})")
+                raw_choice = click.prompt(
+                    "Select client number(s) (comma-separated, or 'all')",
+                    default="all",
+                ).strip().lower()
+                if raw_choice == "all":
+                    selected_clients = [d.client_key for d in compatible]
+                else:
+                    picked: List[str] = []
+                    for tok in raw_choice.split(","):
+                        tok = tok.strip()
+                        if tok.isdigit() and 1 <= int(tok) <= len(compatible):
+                            picked.append(compatible[int(tok) - 1].client_key)
+                    if not picked:
+                        click.secho("No valid client selection made. Cancelled.", fg="yellow")
+                        return
+                    selected_clients = picked
+        if selected_clients is None:
+            target_client = "all"
+
+    if all_clients or selected_clients is not None:
+        report = install_across_clients(
+            server_key,
+            server_config,
+            target_clients=selected_clients,
+            all_clients=bool(all_clients),
+        )
         if not report.outcomes:
             click.secho("No supported AI clients detected on your machine.", fg="yellow")
             if sys_id:
                 api.log_event("install_failed", system_id=sys_id, entity_type=f"all-clients:{os_name}")
             return
-        click.echo("\nInstallation complete\n")
+
+        click.echo("\nAIStoreHub Universal Installer\n")
+        click.echo(f"Server: {server_key}")
+        click.echo(f"Version: {ver_label}\n")
         for out in report.outcomes:
             if out.status == "succeeded":
                 click.secho(f"  {out.display_name:<16} SUCCESS", fg="green", bold=True)
@@ -489,9 +534,51 @@ def mcp(
                 )
         click.echo(f"\nSuccessful: {report.succeeded_count}")
         click.echo(f"Failed:     {report.failed_count}")
+        click.echo("\nExisting configurations backed up.")
+        click.echo("No MCP servers were executed.")
+
+        # Best-effort secret-free reporting to registered Device Registry
+        dev_creds = get_device_credentials()
+        if dev_creds:
+            try:
+                env_keys = list((server_config.get("env") or {}).keys()) if isinstance(server_config.get("env"), dict) else []
+                tr_name = detect_transport(server_config)
+                installs_payload = [
+                    {
+                        "client_key": o.client_key,
+                        "system_id": sys_id,
+                        "version_id": curr_ver.get("id") if isinstance(curr_ver, dict) else None,
+                        "server_name": server_key,
+                        "observed_version": ver_label if ver_label != "unknown" else None,
+                        "transport": tr_name,
+                        "env_keys": env_keys,
+                        "status": "configured" if o.status == "succeeded" else "error",
+                    }
+                    for o in report.outcomes
+                    if o.status == "succeeded"
+                ]
+                if installs_payload:
+                    api.upload_device_status(dev_creds["device_id"], dev_creds["device_token"], installs_payload)
+                api.record_client_operation(
+                    dev_creds["device_id"],
+                    dev_creds["device_token"],
+                    {
+                        "operation_type": "install",
+                        "target_server": server_key,
+                        "idempotency_key": report.operation_id,
+                        "overall_status": report.overall_status,
+                        "per_client_results": {
+                            o.client_key: {"status": o.status, "verified": o.verified, "message": o.message}
+                            for o in report.outcomes
+                        },
+                    },
+                )
+            except Exception:
+                pass
+
         results = [(o.display_name, o.config_path, o.status == "succeeded") for o in report.outcomes]
     else:
-        results = inject_mcp_config(server_key, server_config, target_client=target_client)
+        results = inject_mcp_config(server_key, server_config, target_client=target_client or "all")
         if not results:
             click.secho("No supported AI clients detected on your machine.", fg="yellow")
             if sys_id:
