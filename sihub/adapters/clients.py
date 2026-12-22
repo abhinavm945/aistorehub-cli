@@ -126,3 +126,13 @@ class ZedAdapter(BaseClientAdapter):
         if isinstance(data, dict) and "mcpServers" in data and "context_servers" not in data:
             return "mcpServers"
         return "context_servers"
+
+
+class AntigravityAdapter(BaseClientAdapter):
+    client_key = "antigravity"
+    display_name = "Antigravity"
+    supported_transports = ("stdio", "sse", "streamable-http", "http")
+    default_servers_key = "mcpServers"
+
+    def config_path(self, scope: str = "auto") -> Path:
+        return Path.home() / ".gemini" / "antigravity" / "mcp_config.json"

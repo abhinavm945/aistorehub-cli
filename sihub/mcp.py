@@ -162,7 +162,7 @@ def resolve_mcp_server_config(
     )
 
 
-CLIENT_CHOICES = ["all", "cursor", "claude", "windsurf", "zed", "vscode", "claude-code"]
+CLIENT_CHOICES = ["all", "cursor", "claude", "windsurf", "zed", "vscode", "claude-code", "antigravity"]
 
 _SECRET_VALUE_RE = re.compile(
     r"(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]+PRIVATE KEY-----|xox[baprs]-[A-Za-z0-9-]{10,})"
@@ -207,6 +207,10 @@ def get_vscode_config_path() -> Path:
 
 def get_claude_code_config_path() -> Path:
     return Path.cwd() / ".mcp.json"
+
+
+def get_antigravity_config_path() -> Path:
+    return Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
 
 
 def _servers_key_for_client(client_key: str, data: Optional[Dict[str, Any]] = None) -> str:
@@ -255,6 +259,8 @@ def _iter_client_targets(target_client: str = "all") -> List[Tuple[str, str, Pat
         targets.append(("claude-code", "Claude Code", get_claude_code_config_path()))
     if target_client in ("all", "zed"):
         targets.append(("zed", "Zed", get_zed_config_path()))
+    if target_client in ("all", "antigravity"):
+        targets.append(("antigravity", "Antigravity", get_antigravity_config_path()))
     return targets
 
 

@@ -56,16 +56,20 @@ def test_six_adapters_detect_write_verify_backup_and_remove_preserving_settings(
     cc_cfg = get_adapter("claude-code").config_path()
     cc_cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
 
+    ag_cfg = get_adapter("antigravity").config_path()
+    ag_cfg.parent.mkdir(parents=True, exist_ok=True)
+    ag_cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+
     zed_cfg = get_adapter("zed").config_path()
     zed_cfg.parent.mkdir(parents=True, exist_ok=True)
     zed_cfg.write_text(json.dumps({"theme": "One Dark", "vim_mode": True, "context_servers": {"keep": {"command": "ls"}}}), encoding="utf-8")
 
     detections = detect_all_clients()
-    assert len(detections) == 6
+    assert len(detections) == 7
     assert all(d.installed for d in detections)
 
     stdio_cfg = {"command": "npx", "args": ["-y", "markdownify-mcp@2.1.0"], "env": {"API_KEY": "<SET_API_KEY>"}}
-    for key in ("cursor", "claude", "windsurf", "vscode", "claude-code", "zed"):
+    for key in ("cursor", "claude", "windsurf", "vscode", "claude-code", "zed", "antigravity"):
         adapter = get_adapter(key)
         res = adapter.write_config("zcaceres/markdownify-mcp", stdio_cfg)
         assert res.success is True, f"{key} failed: {res.error}"
@@ -229,7 +233,7 @@ def test_cli_clients_and_mcp_install_all_clients_never_execute_servers(tmp_path,
         res_clients = runner.invoke(cli, ["clients", "--json"])
         assert res_clients.exit_code == 0, res_clients.output
         parsed = json.loads(res_clients.output)
-        assert len(parsed) == 6
+        assert len(parsed) == 7
 
         # Simulate registered device credentials to verify zero-secret operation reporting
         monkeypatch.setenv("AISTOREHUB_DEVICE_ID", "dev-uuid-123")

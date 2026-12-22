@@ -15,6 +15,7 @@ from sihub.adapters.base import (
     redact_secrets,
 )
 from sihub.adapters.clients import (
+    AntigravityAdapter,
     ClaudeCodeAdapter,
     ClaudeDesktopAdapter,
     CursorAdapter,
@@ -30,6 +31,7 @@ ADAPTER_CLASSES = (
     VSCodeAdapter,
     ClaudeCodeAdapter,
     ZedAdapter,
+    AntigravityAdapter,
 )
 
 ADAPTER_BY_KEY: Dict[str, BaseClientAdapter] = {cls.client_key: cls() for cls in ADAPTER_CLASSES}
